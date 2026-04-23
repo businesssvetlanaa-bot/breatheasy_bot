@@ -1,0 +1,6 @@
+.env
+*.session
+*.session-journal
+breatheasy.db
+__pycache__/
+*.py[cod]
