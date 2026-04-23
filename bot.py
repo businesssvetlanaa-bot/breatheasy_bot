@@ -5,9 +5,11 @@ import asyncio
 import logging
 import os
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
+import httpx
 from anthropic import AsyncAnthropic
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -19,8 +21,6 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from telethon import TelegramClient
-from telethon.errors import ChannelPrivateError, UsernameNotOccupiedError
 
 load_dotenv()
 
@@ -32,13 +32,19 @@ logger = logging.getLogger(__name__)
 
 # ── Конфигурация ──────────────────────────────────────────────────────────────
 
-BOT_TOKEN   = os.getenv("BOT_TOKEN")
-API_ID      = int(os.getenv("TELEGRAM_API_ID", "0"))
-API_HASH    = os.getenv("TELEGRAM_API_HASH", "")
-CLAUDE_KEY  = os.getenv("CLAUDE_API_KEY")
-DB_PATH     = "breatheasy.db"
+BOT_TOKEN  = os.getenv("BOT_TOKEN")
+CLAUDE_KEY = os.getenv("CLAUDE_API_KEY")
+DB_PATH    = "breatheasy.db"
 
-# Состояния диалога (ConversationHandler)
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    )
+}
+
+# Состояния диалога
 (MAIN_MENU, ADDING_CHANNEL, REMOVING_CHANNEL, SEARCHING, SETTINGS_MENU) = range(5)
 
 DEFAULT_KEYWORDS = [
@@ -48,12 +54,10 @@ DEFAULT_KEYWORDS = [
     "дыхание", "благодарность", "mindfulness", "affirmation", "meditation",
 ]
 
-PERIOD_DAYS  = {"day": 1,  "week": 7, "month": 30}
+PERIOD_DAYS  = {"day": 1,  "week": 7,  "month": 30}
 PERIOD_LABEL = {"day": "сегодня", "week": "за неделю", "month": "за месяц"}
 
-# Глобальные клиенты
 anthropic_client = AsyncAnthropic(api_key=CLAUDE_KEY)
-telethon_client  = TelegramClient("breatheasy_session", API_ID, API_HASH)
 
 
 # ── База данных ───────────────────────────────────────────────────────────────
@@ -117,6 +121,96 @@ def db_setting(key: str, default: str = "") -> str:
         return row[0] if row else default
 
 
+# ── Парсинг Telegram-каналов ──────────────────────────────────────────────────
+
+async def fetch_channel_info(username: str) -> tuple:
+    """Проверяет канал и возвращает (существует, название)."""
+    url = f"https://t.me/s/{username}"
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
+            resp = await client.get(url, headers=HEADERS)
+            if resp.status_code != 200:
+                return False, ""
+            soup = BeautifulSoup(resp.text, "html.parser")
+            title_el = soup.select_one(".tgme_channel_info_header_title")
+            if not title_el:
+                return False, ""
+            title = title_el.get_text(strip=True)
+            return True, title
+    except Exception as e:
+        logger.warning("fetch_channel_info @%s: %s", username, e)
+        return False, ""
+
+
+async def fetch_posts(
+    username: str,
+    title: str,
+    since: datetime,
+    keywords: list,
+    limit: int,
+) -> list:
+    """Возвращает посты канала, подходящие по дате и ключевым словам."""
+    url = f"https://t.me/s/{username}"
+    posts = []
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
+            resp = await client.get(url, headers=HEADERS)
+            if resp.status_code != 200:
+                return []
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        messages = soup.select(".tgme_widget_message")
+
+        for msg in reversed(messages):
+            text_el = msg.select_one(".tgme_widget_message_text")
+            date_el = msg.select_one(".tgme_widget_message_date time")
+            link_el = msg.select_one(".tgme_widget_message_date a")
+
+            if not text_el or not date_el:
+                continue
+
+            text = text_el.get_text(separator="\n", strip=True)
+            if not text:
+                continue
+
+            date_str = date_el.get("datetime", "")
+            try:
+                post_dt = datetime.fromisoformat(date_str)
+                if post_dt.tzinfo:
+                    post_dt = post_dt.astimezone(timezone.utc).replace(tzinfo=None)
+            except Exception:
+                continue
+
+            if post_dt < since:
+                continue
+
+            if keywords and not any(kw.lower() in text.lower() for kw in keywords):
+                continue
+
+            link = link_el["href"] if link_el else f"https://t.me/{username}"
+            posts.append({
+                "channel":       username,
+                "channel_title": title or username,
+                "text":          text[:1500],
+                "date":          post_dt.strftime("%d.%m.%Y"),
+                "link":          link,
+            })
+
+            if len(posts) >= limit:
+                break
+
+    except Exception as e:
+        logger.warning("fetch_posts @%s: %s", username, e)
+
+    return posts
+
+
+async def search_posts(username: str, title: str, keyword: str, limit: int = 3) -> list:
+    """Ищет посты по ключевому слову (последние ~30 постов канала)."""
+    since = datetime.utcnow() - timedelta(days=365)
+    return await fetch_posts(username, title, since, [keyword], limit)
+
+
 # ── Клавиатуры ────────────────────────────────────────────────────────────────
 
 def main_kb() -> InlineKeyboardMarkup:
@@ -136,28 +230,13 @@ def back_kb(to: str = "cancel") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("« Назад", callback_data=to)]])
 
 
-# ── Вспомогательные функции ───────────────────────────────────────────────────
-
-async def ensure_connected() -> None:
-    if not telethon_client.is_connected():
-        await telethon_client.connect()
-
-
-async def send_menu(update: Update, text: str = "Главное меню:") -> int:
-    if update.callback_query:
-        await update.callback_query.edit_message_text(text, reply_markup=main_kb())
-    else:
-        await update.message.reply_text(text, reply_markup=main_kb())
-    return MAIN_MENU
-
-
 # ── /start ────────────────────────────────────────────────────────────────────
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text(
         "🌿 *BreatheEasy Bot*\n\n"
         "Слежу за Telegram-каналами об аффирмациях, медитациях и мотивации. "
-        "Собираю посты и делаю краткие ИИ-саммари.\n\n"
+        "Собираю посты и делаю краткие ИИ-саммари через Claude.\n\n"
         "Выберите действие:",
         reply_markup=main_kb(),
         parse_mode="Markdown",
@@ -165,7 +244,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return MAIN_MENU
 
 
-# ── Управление каналами ───────────────────────────────────────────────────────
+# ── Каналы ────────────────────────────────────────────────────────────────────
 
 async def channels_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
@@ -179,9 +258,9 @@ async def channels_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     await query.edit_message_text(
         f"📡 *Мои каналы*\n\n{body}",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("➕ Добавить канал",  callback_data="add_channel")],
-            [InlineKeyboardButton("➖ Удалить канал",   callback_data="remove_menu")],
-            [InlineKeyboardButton("« Назад",            callback_data="cancel")],
+            [InlineKeyboardButton("➕ Добавить канал", callback_data="add_channel")],
+            [InlineKeyboardButton("➖ Удалить канал",  callback_data="remove_menu")],
+            [InlineKeyboardButton("« Назад",           callback_data="cancel")],
         ]),
         parse_mode="Markdown",
     )
@@ -192,8 +271,9 @@ async def add_channel_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE)
     query = update.callback_query
     await query.answer()
     await query.edit_message_text(
-        "📡 Введите username канала:\n\nНапример: `meditaciya` или `@meditaciya`\n\n"
-        "_Бот должен иметь доступ к каналу (публичный или вы подписаны)._",
+        "📡 Введите username канала:\n\n"
+        "Например: `meditation_daily` или `@meditation_daily`\n\n"
+        "_Работает только с публичными каналами._",
         reply_markup=back_kb("cancel"),
         parse_mode="Markdown",
     )
@@ -204,25 +284,22 @@ async def add_channel_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
     username = update.message.text.strip().lstrip("@")
     msg = await update.message.reply_text("⏳ Проверяю канал...")
 
-    try:
-        await ensure_connected()
-        entity = await telethon_client.get_entity(username)
-        title = getattr(entity, "title", username)
+    exists, title = await fetch_channel_info(username)
 
-        if db_add_channel(username, title):
-            text = f"✅ Канал *{title}* (`@{username}`) добавлен!"
-        else:
-            text = f"⚠️ Канал `@{username}` уже есть в списке."
+    if not exists:
+        await msg.edit_text(
+            f"❌ Канал `@{username}` не найден или приватный.\n\n"
+            "Убедитесь, что канал публичный и username написан верно.",
+            parse_mode="Markdown",
+        )
+    elif db_add_channel(username, title):
+        await msg.edit_text(
+            f"✅ Канал *{title}* (`@{username}`) добавлен!",
+            parse_mode="Markdown",
+        )
+    else:
+        await msg.edit_text(f"⚠️ Канал `@{username}` уже есть в списке.", parse_mode="Markdown")
 
-    except (UsernameNotOccupiedError, ValueError):
-        text = f"❌ Канал `@{username}` не найден. Проверьте username."
-    except ChannelPrivateError:
-        text = f"❌ Канал `@{username}` приватный — доступ закрыт."
-    except Exception as e:
-        logger.error("add_channel error: %s", e)
-        text = "❌ Не удалось добавить канал. Попробуйте ещё раз."
-
-    await msg.edit_text(text, parse_mode="Markdown")
     await update.message.reply_text("Главное меню:", reply_markup=main_kb())
     return MAIN_MENU
 
@@ -233,9 +310,7 @@ async def remove_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
 
     channels = db_channels()
     if not channels:
-        await query.edit_message_text(
-            "📡 Список каналов пуст.", reply_markup=back_kb("channels")
-        )
+        await query.edit_message_text("📡 Список пуст.", reply_markup=back_kb("channels"))
         return MAIN_MENU
 
     buttons = [
@@ -254,7 +329,7 @@ async def remove_channel_do(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     query = update.callback_query
     await query.answer()
 
-    username = query.data[4:]  # убираем префикс "del_"
+    username = query.data[4:]
     db_remove_channel(username)
     await query.edit_message_text(
         f"✅ Канал `@{username}` удалён.\n\nГлавное меню:",
@@ -270,7 +345,7 @@ async def digest_period_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
     query = update.callback_query
     await query.answer()
     await query.edit_message_text(
-        "📰 *Дайджест*\n\nВыберите период для сбора постов:",
+        "📰 *Дайджест*\n\nВыберите период:",
         reply_markup=InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("📅 Сегодня", callback_data="digest_day"),
@@ -288,7 +363,7 @@ async def digest_generate(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     query = update.callback_query
     await query.answer()
 
-    period = query.data[7:]  # убираем "digest_"
+    period = query.data[7:]
     days   = PERIOD_DAYS[period]
     label  = PERIOD_LABEL[period]
 
@@ -300,31 +375,25 @@ async def digest_generate(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return MAIN_MENU
 
-    await query.edit_message_text(f"⏳ Собираю посты {label}... Это займёт несколько секунд.")
+    await query.edit_message_text(
+        f"⏳ Собираю посты {label} из {len(channels)} каналов...\nЭто займёт ~10–30 секунд."
+    )
 
-    keywords      = db_keywords()
-    since         = datetime.utcnow() - timedelta(days=days)
-    max_per_ch    = int(db_setting("max_posts_per_channel", "10"))
-    all_posts     = []
+    keywords   = db_keywords()
+    since      = datetime.utcnow() - timedelta(days=days)
+    max_per_ch = int(db_setting("max_posts_per_channel", "10"))
+    all_posts  = []
 
-    try:
-        await ensure_connected()
-        for username, title in channels:
-            posts = await fetch_posts(username, title, since, keywords, max_per_ch)
-            all_posts.extend(posts)
-    except Exception as e:
-        logger.error("Telethon fetch error: %s", e)
-        await context.bot.send_message(
-            query.message.chat_id,
-            "❌ Ошибка Telethon. Проверьте соединение.",
-            reply_markup=main_kb(),
-        )
-        return MAIN_MENU
+    for username, title in channels:
+        posts = await fetch_posts(username, title, since, keywords, max_per_ch)
+        all_posts.extend(posts)
+        await asyncio.sleep(0.5)  # небольшая пауза между запросами
 
     if not all_posts:
         await context.bot.send_message(
             query.message.chat_id,
-            f"📭 Нет постов по теме {label}. Попробуйте другой период.",
+            f"📭 Нет подходящих постов {label}.\n\n"
+            "Попробуйте другой период или добавьте больше каналов.",
             reply_markup=main_kb(),
         )
         return MAIN_MENU
@@ -340,7 +409,7 @@ async def digest_generate(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         items.append(
             f"*{i}. {post['channel_title']}* | {post['date']}\n"
             f"{summary}\n"
-            f"[→ Читать оригинал]({post['link']})"
+            f"[→ Оригинал]({post['link']})"
         )
 
     overall = await summarize_digest(all_posts, label)
@@ -352,36 +421,6 @@ async def digest_generate(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     return MAIN_MENU
 
 
-async def fetch_posts(
-    username: str,
-    title: str,
-    since: datetime,
-    keywords: list,
-    limit: int,
-) -> list:
-    posts = []
-    try:
-        entity = await telethon_client.get_entity(username)
-        async for msg in telethon_client.iter_messages(entity, limit=300):
-            if msg.date.replace(tzinfo=None) < since:
-                break
-            if not msg.message:
-                continue
-            if any(kw.lower() in msg.message.lower() for kw in keywords):
-                posts.append({
-                    "channel":       username,
-                    "channel_title": title or username,
-                    "text":          msg.message[:1500],
-                    "date":          msg.date.strftime("%d.%m.%Y"),
-                    "link":          f"https://t.me/{username}/{msg.id}",
-                })
-                if len(posts) >= limit:
-                    break
-    except Exception as e:
-        logger.warning("Cannot fetch @%s: %s", username, e)
-    return posts
-
-
 async def summarize_post(text: str) -> str:
     try:
         resp = await anthropic_client.messages.create(
@@ -391,7 +430,7 @@ async def summarize_post(text: str) -> str:
                 "role": "user",
                 "content": (
                     "Напиши краткое резюме поста в 2–3 предложения на русском языке. "
-                    "Выдели главную мысль и практическую ценность для читателя:\n\n" + text
+                    "Выдели главную мысль и практическую ценность:\n\n" + text
                 ),
             }],
         )
@@ -411,8 +450,8 @@ async def summarize_digest(posts: list, period: str) -> str:
                 "role": "user",
                 "content": (
                     f"Ты анализируешь Telegram-посты об аффирмациях, медитациях и мотивации {period}. "
-                    "Напиши итоговую сводку в 3–5 предложений: какие темы были популярны, "
-                    "что объединяет эти посты, главная идея периода:\n\n" + combined
+                    "Напиши итоговую сводку в 3–5 предложений: главные темы, ключевая идея, "
+                    "что объединяет эти посты:\n\n" + combined
                 ),
             }],
         )
@@ -449,7 +488,7 @@ async def search_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     query = update.callback_query
     await query.answer()
     await query.edit_message_text(
-        "🔍 Введите ключевое слово для поиска по всем каналам:",
+        "🔍 Введите слово для поиска по всем каналам:",
         reply_markup=back_kb("cancel"),
     )
     return SEARCHING
@@ -461,7 +500,7 @@ async def search_do(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
     if not channels:
         await update.message.reply_text(
-            "❌ Нет каналов для поиска. Добавьте их через 📡 Каналы.",
+            "❌ Нет каналов. Добавьте их через 📡 Каналы.",
             reply_markup=main_kb(),
         )
         return MAIN_MENU
@@ -469,34 +508,19 @@ async def search_do(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     msg = await update.message.reply_text(f"🔍 Ищу «{keyword}» по {len(channels)} каналам...")
     results = []
 
-    try:
-        await ensure_connected()
-        for username, title in channels:
-            try:
-                async for m in telethon_client.iter_messages(username, search=keyword, limit=3):
-                    if m.message:
-                        results.append({
-                            "channel_title": title or username,
-                            "username":      username,
-                            "text":          m.message[:250],
-                            "date":          m.date.strftime("%d.%m.%Y"),
-                            "link":          f"https://t.me/{username}/{m.id}",
-                        })
-            except Exception as e:
-                logger.warning("Search @%s: %s", username, e)
-    except Exception as e:
-        logger.error("Telethon search: %s", e)
+    for username, title in channels:
+        found = await search_posts(username, title, keyword, limit=3)
+        results.extend(found)
+        await asyncio.sleep(0.5)
 
     if not results:
-        await msg.edit_text(
-            f"📭 По запросу «{keyword}» ничего не найдено.\n\nГлавное меню:",
-        )
+        await msg.edit_text(f"📭 По запросу «{keyword}» ничего не найдено.")
     else:
         lines = []
         for r in results[:10]:
             lines.append(
                 f"*{r['channel_title']}* | {r['date']}\n"
-                f"{r['text']}…\n"
+                f"{r['text'][:200]}…\n"
                 f"[Читать]({r['link']})"
             )
         text = f"🔍 *«{keyword}»* — найдено {len(results)} постов:\n\n" + "\n\n".join(lines)
@@ -518,8 +542,8 @@ async def settings_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     await query.edit_message_text(
         f"⚙️ *Настройки*\n\n"
-        f"📌 Постов на канал в дайджесте: `{max_posts}`\n"
-        f"🔑 Ключевых слов для фильтра: {len(keywords)}\n\n"
+        f"📌 Постов на канал: `{max_posts}`\n"
+        f"🔑 Ключевых слов: {len(keywords)}\n\n"
         f"_{preview}_",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📋 Все ключевые слова", callback_data="show_keywords")],
@@ -535,16 +559,12 @@ async def show_keywords(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     await query.answer()
 
     keywords = db_keywords()
-    text = "🔑 *Ключевые слова для фильтрации:*\n\n" + "\n".join(f"• {kw}" for kw in keywords)
-    await query.edit_message_text(
-        text,
-        reply_markup=back_kb("settings"),
-        parse_mode="Markdown",
-    )
+    text = "🔑 *Ключевые слова:*\n\n" + "\n".join(f"• {kw}" for kw in keywords)
+    await query.edit_message_text(text, reply_markup=back_kb("settings"), parse_mode="Markdown")
     return SETTINGS_MENU
 
 
-# ── Отмена / Назад ────────────────────────────────────────────────────────────
+# ── Отмена ────────────────────────────────────────────────────────────────────
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
@@ -561,11 +581,6 @@ async def main() -> None:
     print("=" * 50)
     print("🌿 BreatheEasy Bot")
     print("=" * 50)
-    print("🔐 Подключаю Telethon...")
-    print("   (При первом запуске введите номер телефона и код из Telegram)")
-    await telethon_client.start()
-    print("✅ Telethon подключён!")
-    print()
 
     app = Application.builder().token(BOT_TOKEN).build()
 
@@ -573,15 +588,15 @@ async def main() -> None:
         entry_points=[CommandHandler("start", cmd_start)],
         states={
             MAIN_MENU: [
-                CallbackQueryHandler(channels_menu,       pattern="^channels$"),
-                CallbackQueryHandler(add_channel_prompt,  pattern="^add_channel$"),
-                CallbackQueryHandler(remove_menu,         pattern="^remove_menu$"),
-                CallbackQueryHandler(remove_channel_do,   pattern="^del_"),
-                CallbackQueryHandler(digest_period_menu,  pattern="^digest$"),
-                CallbackQueryHandler(digest_generate,     pattern="^digest_(day|week|month)$"),
-                CallbackQueryHandler(search_prompt,       pattern="^search$"),
-                CallbackQueryHandler(settings_menu,       pattern="^settings$"),
-                CallbackQueryHandler(cancel,              pattern="^cancel$"),
+                CallbackQueryHandler(channels_menu,      pattern="^channels$"),
+                CallbackQueryHandler(add_channel_prompt, pattern="^add_channel$"),
+                CallbackQueryHandler(remove_menu,        pattern="^remove_menu$"),
+                CallbackQueryHandler(remove_channel_do,  pattern="^del_"),
+                CallbackQueryHandler(digest_period_menu, pattern="^digest$"),
+                CallbackQueryHandler(digest_generate,    pattern="^digest_(day|week|month)$"),
+                CallbackQueryHandler(search_prompt,      pattern="^search$"),
+                CallbackQueryHandler(settings_menu,      pattern="^settings$"),
+                CallbackQueryHandler(cancel,             pattern="^cancel$"),
             ],
             ADDING_CHANNEL: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, add_channel_receive),
@@ -597,9 +612,9 @@ async def main() -> None:
                 CallbackQueryHandler(cancel, pattern="^cancel$"),
             ],
             SETTINGS_MENU: [
-                CallbackQueryHandler(show_keywords,  pattern="^show_keywords$"),
-                CallbackQueryHandler(settings_menu,  pattern="^settings$"),
-                CallbackQueryHandler(cancel,         pattern="^cancel$"),
+                CallbackQueryHandler(show_keywords, pattern="^show_keywords$"),
+                CallbackQueryHandler(settings_menu, pattern="^settings$"),
+                CallbackQueryHandler(cancel,        pattern="^cancel$"),
             ],
         },
         fallbacks=[CommandHandler("start", cmd_start)],
@@ -607,9 +622,8 @@ async def main() -> None:
     )
     app.add_handler(conv)
 
-    print("🚀 Бот запущен! Откройте Telegram и напишите /start вашему боту.")
-    print("   Для остановки нажмите Ctrl+C")
-    print()
+    print("🚀 Бот запущен! Напишите /start вашему боту в Telegram.")
+    print("   Для остановки нажмите Ctrl+C\n")
 
     async with app:
         await app.start()
@@ -622,7 +636,6 @@ async def main() -> None:
             await app.updater.stop()
             await app.stop()
 
-    await telethon_client.disconnect()
     print("\n👋 Бот остановлен.")
 
 
